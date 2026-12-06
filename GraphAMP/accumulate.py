@@ -1,10 +1,10 @@
-import networkx as nx
 import pickle
-from sqlalchemy.orm import sessionmaker
 
+import networkx as nx
 from boto3_tools import S3
 from database.db import get_session
-from database.models import ModelUpdates, Models
+from database.models import Models, ModelUpdates
+from sqlalchemy.orm import sessionmaker
 
 
 async def accumulate(

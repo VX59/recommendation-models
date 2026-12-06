@@ -1,16 +1,15 @@
-from sqlalchemy.future import select
-from sqlalchemy import desc
-from sqlalchemy.orm import sessionmaker
-from database.db import get_session
-from database.models import MusiqlHistory, ModelUpdates
-
-import numpy as np
 from dataclasses import dataclass
+
 import networkx as nx
-from typing import Optional
+import numpy as np
+from database.db import get_session
+from database.models import ModelUpdates, MusiqlHistory
+from sqlalchemy import desc
+from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
 
 
-async def pull_history() -> Optional[list[MusiqlHistory]]:
+async def pull_history() -> list[MusiqlHistory] | None:
     session_maker: sessionmaker = get_session()
 
     stmt = select(ModelUpdates.dttm).order_by(desc(ModelUpdates.dttm)).limit(1)
@@ -201,7 +200,7 @@ def calculate_Ce(G: nx.DiGraph, session: list[SessionEvent]):
                 G[u][v]["weight"] *= 1 + 0.37 * Ce
 
 
-async def compute_session() -> Optional[nx.DiGraph]:
+async def compute_session() -> nx.DiGraph | None:
     rows = await pull_history()
     if rows is None:
         return None

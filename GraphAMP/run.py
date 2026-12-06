@@ -1,16 +1,17 @@
+import asyncio
+
+from boto3_tools import S3, get_S3
+from database.db import get_session
+from database.models import Models, Users
+from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+
 from .accumulate import accumulate
 from .compute_session import compute_session
 from .seed import seed_new
-from database.db import get_session
-from boto3_tools import S3, get_S3
-from database.models import Users, Models
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.future import select
-import asyncio
-from typing import List
 
 
-async def main():
+async def _main():
     session_maker: sessionmaker = get_session()
     async with session_maker() as session:
         stmt = (
@@ -20,7 +21,7 @@ async def main():
             .where(Models.algorithm == "gamp")
         )
         results = await session.execute(stmt)
-        models: List[Models] = results.scalars().all()
+        models: list[Models] = results.scalars().all()
 
     s3_service: S3 = get_S3()
 
@@ -31,5 +32,9 @@ async def main():
         await accumulate(G, Gdt, model, s3_service)
 
 
+def main():
+    asyncio.run(_main())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
