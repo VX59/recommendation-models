@@ -35,7 +35,7 @@ async def update_nodes(
         graph_data = file_stream.read()
         G = pickle.loads(graph_data)
 
-    except Exception:
+    except (RuntimeError, KeyError):
         G = nx.DiGraph()
 
     rows: list[MusiqlRepository] = await fetch_library(model.user_id)
@@ -62,11 +62,9 @@ async def update_nodes(
 
     for i in nodes:
         for j in nodes:
-            if not G.has_edge(i, j):
-                # only lightly connect new nodes (NOT full dense init)
-                if i in new_nodes or j in new_nodes:
-                    G.add_edge(i, j, weight=0.05)
-                    new_edges += 1
+            if not G.has_edge(i, j) and (i in new_nodes or j in new_nodes):
+                G.add_edge(i, j, weight=0.05)
+                new_edges += 1
 
     # --- 4. Light self-reinforcement for new nodes ---
     for uri in new_nodes:
