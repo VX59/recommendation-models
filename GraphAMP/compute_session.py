@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 
-import networkx as nx
 import numpy as np
 from database.db import get_session
 from database.models import ModelUpdates, MusiqlHistory
@@ -97,44 +96,57 @@ def pull_continuous_session(
     return continuous_session, Ks
 
 
-def build_session_dt_graph(session: list) -> nx.Graph:
-    G = nx.DiGraph()
-    for event in session:
-        G.add_node(event.uri)
+@dataclass
+class SessionMatrix:
+    """Transition-weight deltas from one batch of listening history.
 
-    return G
+    S[i, j] is the delta for uris[i] -> uris[j]; mask marks the transitions the
+    session actually touched (only those are applied to the library model).
+    """
+
+    uris: list[str]
+    S: np.ndarray
+    mask: np.ndarray
+
+    def index(self) -> dict[str, int]:
+        return {uri: i for i, uri in enumerate(self.uris)}
+
+    def add(self, u: str, v: str, value: float, index: dict[str, int]):
+        i, j = index[u], index[v]
+        self.S[i, j] += value
+        self.mask[i, j] = True
+
+
+def build_session_matrix(session: list[SessionEvent]) -> SessionMatrix:
+    uris = list(dict.fromkeys(event.uri for event in session))
+    n = len(uris)
+    return SessionMatrix(uris, np.zeros((n, n)), np.zeros((n, n), dtype=bool))
 
 
 def Cs(delta_ij, n):
     return np.exp(-((delta_ij - 1) / np.sqrt(n)))
 
 
-def calculate_Cs(G: nx.DiGraph, continuous_session: list[SessionEvent]):
-    cs_ids = [event.uri for event in continuous_session]
-    n = len(cs_ids)
+def calculate_Cs(M: SessionMatrix, continuous_session: list[SessionEvent]):
+    idx = M.index()
+    cs_idx = np.array([idx[event.uri] for event in continuous_session], dtype=np.intp)
+    n = len(cs_idx)
 
-    cs_index_map = {idx: uri for idx, uri in enumerate(cs_ids)}
-
-    for i in range(n):
-        for j in range(i + 1, n):
-            delta_ij = j - i
-
-            u = cs_index_map[i]
-            v = cs_index_map[j]
-
-            cs = Cs(delta_ij, n)
-
-            if not G.has_edge(u, v):
-                G.add_edge(u, v, weight=0.0)
-
-            G[u][v]["weight"] += cs
+    # every ordered pair (i < j) in the continuous session, one row at a time
+    for i in range(n - 1):
+        delta_ij = np.arange(1, n - i)
+        u = cs_idx[i]
+        v = cs_idx[i + 1 :]
+        np.add.at(M.S[u], v, Cs(delta_ij, n))
+        M.mask[u, v] = True
 
 
 def Cw_penalty(K: int, S: int):
     return -(K / max(1, S * 0.1))
 
 
-def calculate_Cw(G: nx.DiGraph, Ks: list[ContinuityBreak], S: int):
+def calculate_Cw(M: SessionMatrix, Ks: list[ContinuityBreak], S: int):
+    index = M.index()
     for continuity_break in Ks:
         if continuity_break.skipped_songs:
             weighted_average = np.mean(
@@ -155,52 +167,52 @@ def calculate_Cw(G: nx.DiGraph, Ks: list[ContinuityBreak], S: int):
             u = continuity_break.start.uri
             v = continuity_break.end.uri
 
-            if not G.has_edge(u, v):
-                G.add_edge(u, v, weight=0.0)
-
-            G[u][v]["weight"] += penalty
+            M.add(u, v, penalty, index)
 
             for idx, skipped in enumerate(cw_ids):
                 factor = (idx + 1) / K
 
-                if not G.has_edge(u, skipped):
-                    G.add_edge(u, skipped, weight=0.0)
-
-                G[u][skipped]["weight"] += factor * penalty
-
-                if not G.has_edge(skipped, v):
-                    G.add_edge(skipped, v, weight=0.0)
-
-                G[skipped][v]["weight"] += factor * penalty
+                M.add(u, skipped, factor * penalty, index)
+                M.add(skipped, v, factor * penalty, index)
 
 
-def historical_engagement(uri: str, session: list[SessionEvent]):
+def historical_engagement(uris: list[str], session: list[SessionEvent]) -> np.ndarray:
+    """(finished + 1) / (played + 2) per uri, a Beta(1, 1)-smoothed finish rate."""
     finished_threshold = 0.90
 
-    finished = 0
-    num_played = 0
+    finished = dict.fromkeys(uris, 0)
+    num_played = dict.fromkeys(uris, 0)
 
     for event in session:
-        if event.duration_played >= finished_threshold and event.uri == uri:
-            finished += 1
-        if event.uri == uri:
-            num_played += 1
+        if event.uri in num_played:
+            num_played[event.uri] += 1
+            if event.duration_played >= finished_threshold:
+                finished[event.uri] += 1
 
-    return (finished + 1) / (num_played + 2)
-
-
-def calculate_Ce(G: nx.DiGraph, session: list[SessionEvent]):
-    engagement = {u: historical_engagement(u, session) for u in G.nodes}
-
-    for u in G.nodes:
-        for v in G.successors(u):
-            Ce = engagement[u] * engagement[v]
-
-            if G.has_edge(u, v):
-                G[u][v]["weight"] *= 1 + 0.37 * Ce
+    return np.array([(finished[u] + 1) / (num_played[u] + 2) for u in uris])
 
 
-async def compute_session() -> nx.DiGraph | None:
+def calculate_Ce(M: SessionMatrix, session: list[SessionEvent]):
+    engagement = historical_engagement(M.uris, session)
+    Ce = np.outer(engagement, engagement)
+    M.S *= np.where(M.mask, 1 + 0.37 * Ce, 1.0)
+
+
+def normalize_rows(M: SessionMatrix):
+    """Per row, over touched transitions: subtract the min, then scale to sum 1."""
+    S, mask = M.S, M.mask
+    has_edges = mask.any(axis=1)
+
+    row_min = np.where(mask, S, np.inf).min(axis=1)
+    row_min[~has_edges] = 0.0
+    S -= np.where(mask, row_min[:, None], 0.0)
+
+    total = np.where(mask, S, 0.0).sum(axis=1)
+    scale = np.where(total > 0, total, 1.0)
+    S /= scale[:, None]
+
+
+async def compute_session() -> SessionMatrix | None:
     rows = await pull_history()
     if rows is None:
         return None
@@ -208,26 +220,11 @@ async def compute_session() -> nx.DiGraph | None:
     session = build_session(rows)
     continuous_session, Ks = pull_continuous_session(session)
 
-    Gdt: nx.DiGraph = build_session_dt_graph(session)
+    M = build_session_matrix(session)
 
-    calculate_Cw(Gdt, Ks, len(session))
-    calculate_Cs(Gdt, continuous_session)
-    calculate_Ce(Gdt, session)
+    calculate_Cw(M, Ks, len(session))
+    calculate_Cs(M, continuous_session)
+    calculate_Ce(M, session)
+    normalize_rows(M)
 
-    for u in Gdt.nodes:
-        weights = [Gdt[u][v]["weight"] for v in Gdt.successors(u)]
-
-        if not weights:
-            continue
-
-        min_w = min(weights)
-        for v in Gdt.successors(u):
-            Gdt[u][v]["weight"] -= min_w
-
-        total = sum(Gdt[u][v]["weight"] for v in Gdt.successors(u))
-
-        if total > 0:
-            for v in Gdt.successors(u):
-                Gdt[u][v]["weight"] /= total
-
-    return Gdt
+    return M

@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from .accumulate import accumulate
 from .compute_session import compute_session
+from .model import save_model
 from .seed import seed_new
 
 
@@ -26,10 +27,12 @@ async def _main():
     s3_service: S3 = get_S3()
 
     for model in models:
-        G = await seed_new(model, s3_service)
-        if not (Gdt := await compute_session()):
+        library = await seed_new(model, s3_service)
+        if not (session := await compute_session()):
+            # Still save: picks up library changes from seeding.
+            save_model(library, model.uri, s3_service)
             continue
-        await accumulate(G, Gdt, model, s3_service)
+        await accumulate(library, session, model, s3_service)
 
 
 def main():
